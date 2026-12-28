@@ -217,6 +217,13 @@ fn partial_window_right_padded_masked() {
 
 #[cfg(any(feature = "std", feature = "alloc"))]
 #[test]
+#[should_panic]
+fn slice_pad_mask_oob_panics_before_allocating() {
+  let _ = slice_pad_mask::<()>(&[], &Span::new(0, 1, isize::MAX as usize), ());
+}
+
+#[cfg(any(feature = "std", feature = "alloc"))]
+#[test]
 fn try_variant_errors_on_oob() {
   let s = Span::new(9, 4, 4);
   assert!(try_slice_pad_mask(&[0; 10], &s, 0i32).is_err());
@@ -323,14 +330,26 @@ fn packed_unrepresentable_window_is_alloc_failed() {
   );
 }
 
-#[cfg(all(feature = "packvec", not(any(feature = "std", feature = "alloc"))))]
+#[cfg(all(
+  feature = "packvec",
+  not(all(any(feature = "std", feature = "alloc"), target_has_atomic = "ptr"))
+))]
 #[test]
-fn packed_without_alloc_rejects_window_past_inline_capacity() {
+fn packed_inline_only_rejects_window_past_inline_capacity() {
   let window = packvec::Bytes::INLINE_CAPACITY + 1;
   let span = Span::new(0, 1, window);
   assert_eq!(
     try_slice_pad_mask_packed(&[1u8], &span, 0),
     Err(WinditError::AllocFailed { elements: window })
+  );
+
+  let u32_window = packvec::Vec::<u32>::INLINE_CAPACITY + 1;
+  let u32_span = Span::new(0, 1, u32_window);
+  assert_eq!(
+    try_slice_pad_mask_packed(&[1u32], &u32_span, 0),
+    Err(WinditError::AllocFailed {
+      elements: u32_window
+    })
   );
 }
 

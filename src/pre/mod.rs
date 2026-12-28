@@ -128,12 +128,13 @@ pub fn slice_pad_mask<T: Copy>(elements: &[T], span: &Span, pad: T) -> (Vec<T>, 
     span.len(),
     elements.len()
   );
+  let real = &elements[span.start()..span.end()];
   let window = span.window();
 
   let mut values = Vec::with_capacity(window);
   let mut mask = Vec::with_capacity(window);
 
-  values.extend_from_slice(&elements[span.start()..span.end()]);
+  values.extend_from_slice(real);
   values.resize(window, pad);
   mask.resize(span.len(), 1u8);
   mask.resize(window, 0u8);
@@ -224,8 +225,19 @@ pub fn try_slice_pad_mask_packed<T: Copy + Send + Sync>(
   let window = span.window();
   let too_large = || WinditError::AllocFailed { elements: window };
 
+  // Without heap shared-storage support under this crate's own declared
+  // features (`alloc`/`std`) and target pointer-width atomics, only inline
+  // windows can freeze — and an unrelated dependency unifying `packvec`'s
+  // heap features must not turn this crate's allocation-free tier into a
+  // heap allocation.
+  #[cfg(not(all(any(feature = "std", feature = "alloc"), target_has_atomic = "ptr")))]
+  if window > packvec::Vec::<T>::INLINE_CAPACITY || window > packvec::Bytes::INLINE_CAPACITY {
+    return Err(too_large());
+  }
+
   // Validate both array layouts up front so an unrepresentable `values` or
   // `mask` layout fails in O(1) without allocating or zeroing either buffer.
+  #[cfg(all(any(feature = "std", feature = "alloc"), target_has_atomic = "ptr"))]
   if core::alloc::Layout::array::<T>(window).is_err()
     || core::alloc::Layout::array::<u8>(window).is_err()
   {
