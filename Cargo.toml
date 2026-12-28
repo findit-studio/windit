@@ -89,9 +89,9 @@ half = { version = "2", optional = true, default-features = false }
 # Compact inline-or-shared handles for `pre::try_slice_pad_mask_packed`.
 # `default-features = false` drops packvec's `std` default so bare-metal
 # `--no-default-features --features packvec` and `--features alloc,packvec`
-# stay `no_std`. MSRV: packvec 0.2.1 declares rust-version 1.100, inside this
+# stay `no_std`. MSRV: packvec 0.3 declares rust-version 1.100, inside this
 # crate's 1.101.
-packvec = { version = "0.2.1", optional = true, default-features = false }
+packvec = { version = "0.3", optional = true, default-features = false }
 
 [dev-dependencies]
 criterion = "0.8"
