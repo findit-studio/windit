@@ -249,19 +249,21 @@ pub fn try_slice_pad_mask_packed<T: Copy + Send + Sync>(
 
   let real = &elements[span.start()..required];
   let (values, mask) = if len == window {
-    // Full window: copy directly into a shared/inline `packvec::Vec` (a single
-    // allocation when spilled, with refcount header room included), then fill
-    // the mask in one pass without pre-zeroing.
+    // Full window: reserve the uninitialized mask before copying `values` so a
+    // refused mask never pays to copy `real`, copy directly into a shared or
+    // inline `packvec::Vec` (one allocation when spilled, with refcount header
+    // room included), then fill the mask in one pass and freeze it.
+    let mut mask = packvec::BytesMut::try_with_capacity(window).map_err(|_| too_large())?;
     let values = packvec::Vec::<T>::try_copy_from_slice_in(real, packvec::DEFAULT_ALLOC)
       .map_err(|_| too_large())?;
-    let mut mask = packvec::BytesMut::try_with_capacity(window).map_err(|_| too_large())?;
     mask.try_put_bytes(1u8, window).map_err(|_| too_large())?;
     let mask = mask.try_freeze().map_err(|_| too_large())?;
     (values, mask)
   } else {
-    // Padded tail: reserve both buffers before copying or resizing either so an
-    // unservable allocation fails before proportional work runs (including a
-    // zero-sized `T` with an unservable mask), and write each mask byte once.
+    // Padded tail: reserve both uninitialized buffers before copying or
+    // resizing either so an unservable allocation fails before proportional
+    // work runs (including a zero-sized `T` with an unservable mask), and write
+    // each mask byte once.
     let mut values = packvec::VecMut::<T>::try_with_capacity(window).map_err(|_| too_large())?;
     let mut mask = packvec::BytesMut::try_with_capacity(window).map_err(|_| too_large())?;
     values
