@@ -39,6 +39,27 @@ fn check_span_bounds(elements_len: usize, span: &Span) -> Result<usize, WinditEr
   Ok(required)
 }
 
+/// Validate that `window` elements of `T` and `window` mask bytes each have a
+/// representable array layout and can coexist in the address space alongside
+/// the live `real` input slice.
+#[cfg(any(feature = "std", feature = "alloc"))]
+fn check_alloc_layouts<T>(window: usize, real: &[T]) -> Result<(), WinditError> {
+  let too_large = || WinditError::AllocFailed { elements: window };
+  let Ok(values_layout) = core::alloc::Layout::array::<T>(window) else {
+    return Err(too_large());
+  };
+  if core::alloc::Layout::array::<u8>(window).is_err()
+    || values_layout
+      .size()
+      .checked_add(core::mem::size_of_val(real))
+      .and_then(|bytes| bytes.checked_add(window))
+      .is_none()
+  {
+    return Err(too_large());
+  }
+  Ok(())
+}
+
 /// Slice `elements` to `span`, right-pad to `span.window()` with `pad`, and
 /// write the matching mask into caller-supplied buffers without allocating.
 ///
@@ -171,6 +192,8 @@ pub fn try_slice_pad_mask<T: Copy>(
 ) -> Result<(Vec<T>, Vec<u8>), WinditError> {
   let required = check_span_bounds(elements.len(), span)?;
   let window = span.window();
+  let real = &elements[span.start()..required];
+  check_alloc_layouts(window, real)?;
   let too_large = || WinditError::AllocFailed { elements: window };
 
   // Reserve both vectors before extending or resizing either: the infallible
@@ -185,7 +208,7 @@ pub fn try_slice_pad_mask<T: Copy>(
   let mut mask = Vec::new();
   mask.try_reserve_exact(window).map_err(|_| too_large())?;
 
-  values.extend_from_slice(&elements[span.start()..required]);
+  values.extend_from_slice(real);
   values.resize(window, pad);
   mask.resize(span.len(), 1u8);
   mask.resize(window, 0u8);
@@ -226,6 +249,7 @@ pub fn try_slice_pad_mask_packed<T: Copy + Send + Sync>(
   let required = check_span_bounds(elements.len(), span)?;
   let window = span.window();
   let len = span.len();
+  let real = &elements[span.start()..required];
   let too_large = || WinditError::AllocFailed { elements: window };
 
   // Without heap shared-storage support under this crate's own declared
@@ -238,16 +262,11 @@ pub fn try_slice_pad_mask_packed<T: Copy + Send + Sync>(
     return Err(too_large());
   }
 
-  // Validate both array layouts up front so an unrepresentable `values` or
-  // `mask` layout fails in O(1) without allocating either buffer.
+  // Validate both array layouts and combined address-space fit up front so an
+  // impossible `values` or `mask` layout fails in O(1) without allocating.
   #[cfg(all(any(feature = "std", feature = "alloc"), target_has_atomic = "ptr"))]
-  if core::alloc::Layout::array::<T>(window).is_err()
-    || core::alloc::Layout::array::<u8>(window).is_err()
-  {
-    return Err(too_large());
-  }
+  check_alloc_layouts(window, real)?;
 
-  let real = &elements[span.start()..required];
   let (values, mask) = if len == window {
     // Full window: reserve the uninitialized mask before copying `values` so a
     // refused mask never pays to copy `real`, copy directly into a shared or
