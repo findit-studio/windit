@@ -41,9 +41,9 @@ fn check_span_bounds(elements_len: usize, span: &Span) -> Result<usize, WinditEr
 
 /// Validate that `window` elements of `T` and `window` mask bytes each have a
 /// representable array layout and can coexist in the address space alongside
-/// the live `real` input slice.
+/// the live `elements` input slice.
 #[cfg(any(feature = "std", feature = "alloc"))]
-fn check_alloc_layouts<T>(window: usize, real: &[T]) -> Result<(), WinditError> {
+fn check_alloc_layouts<T>(window: usize, elements: &[T]) -> Result<(), WinditError> {
   let too_large = || WinditError::AllocFailed { elements: window };
   let Ok(values_layout) = core::alloc::Layout::array::<T>(window) else {
     return Err(too_large());
@@ -51,7 +51,7 @@ fn check_alloc_layouts<T>(window: usize, real: &[T]) -> Result<(), WinditError> 
   if core::alloc::Layout::array::<u8>(window).is_err()
     || values_layout
       .size()
-      .checked_add(core::mem::size_of_val(real))
+      .checked_add(core::mem::size_of_val(elements))
       .and_then(|bytes| bytes.checked_add(window))
       .is_none()
   {
@@ -192,8 +192,8 @@ pub fn try_slice_pad_mask<T: Copy>(
 ) -> Result<(Vec<T>, Vec<u8>), WinditError> {
   let required = check_span_bounds(elements.len(), span)?;
   let window = span.window();
+  check_alloc_layouts(window, elements)?;
   let real = &elements[span.start()..required];
-  check_alloc_layouts(window, real)?;
   let too_large = || WinditError::AllocFailed { elements: window };
 
   // Reserve both vectors before extending or resizing either: the infallible
@@ -265,7 +265,7 @@ pub fn try_slice_pad_mask_packed<T: Copy + Send + Sync>(
   // Validate both array layouts and combined address-space fit up front so an
   // impossible `values` or `mask` layout fails in O(1) without allocating.
   #[cfg(all(any(feature = "std", feature = "alloc"), target_has_atomic = "ptr"))]
-  check_alloc_layouts(window, real)?;
+  check_alloc_layouts(window, elements)?;
 
   let (values, mask) = if len == window {
     // Full window: reserve the uninitialized mask before copying `values` so a
