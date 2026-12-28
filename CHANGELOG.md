@@ -6,6 +6,28 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## Unreleased
 
+## 0.5.3 - 2026-12-28
+
+### Added
+
+- Zero-allocation `no_std` planning and padding APIs (#29):
+  - `WindowPlan::span_count` computes the exact number of spans for a
+    `(WindowOptions, input_len)` pair in `O(1)` without allocating.
+  - `WindowPlan::spans_into` writes planned `Span`s directly into a
+    caller-supplied `&mut [Span]` slice, returning the count written.
+  - `pre::slice_pad_mask_into` slices, right-pads, and writes the validity mask
+    into caller-owned `&mut [T]` and `&mut [u8]` buffers with zero allocations.
+- Optional `packvec` feature (off by default, `packvec` `0.3`, with weak
+  feature forwarding `alloc = ["packvec?/alloc"]`,
+  `std = ["alloc", "packvec?/std"]`, `serde = ["dep:serde", "packvec?/serde"]`
+  so `--no-default-features --features packvec` stays `no_std`) enabling
+  `pre::try_slice_pad_mask_packed`, returning compact inline-or-shared
+  `(packvec::Vec<T>, packvec::Bytes)` buffers (#29).
+
+### Changed
+
+- MSRV moves from Rust `1.95` to `1.101` (#29).
+
 ## 0.5.2 - 2026-11-12
 
 ### Fixed
