@@ -153,6 +153,24 @@ fn planner_window_beyond_the_allocator_is_a_typed_error() {
       elements: usize::MAX
     })
   );
+
+  #[derive(Clone, Copy, Debug, PartialEq)]
+  struct ZeroSized;
+  assert_eq!(
+    try_slice_pad_mask(&[ZeroSized], &spans[0], ZeroSized),
+    Err(WinditError::AllocFailed {
+      elements: usize::MAX
+    })
+  );
+
+  let overflow_u32 = (isize::MAX as usize / core::mem::size_of::<u32>()) + 1;
+  let overflow_span = Span::new(0, 1, overflow_u32);
+  assert_eq!(
+    try_slice_pad_mask(&[1u32], &overflow_span, 0),
+    Err(WinditError::AllocFailed {
+      elements: overflow_u32
+    })
+  );
 }
 
 #[cfg(any(feature = "std", feature = "alloc"))]
@@ -290,6 +308,17 @@ fn packed_unrepresentable_window_is_alloc_failed() {
     try_slice_pad_mask_packed(&[ZeroSized], &huge, ZeroSized),
     Err(WinditError::AllocFailed {
       elements: usize::MAX
+    })
+  );
+
+  // An unrepresentable `values` layout whose byte mask would fit in `isize::MAX`
+  // must fail without allocating or zeroing the mask.
+  let overflow_u32 = (isize::MAX as usize / core::mem::size_of::<u32>()) + 1;
+  let overflow_span = Span::new(0, 1, overflow_u32);
+  assert_eq!(
+    try_slice_pad_mask_packed(&[1u32], &overflow_span, 0),
+    Err(WinditError::AllocFailed {
+      elements: overflow_u32
     })
   );
 }

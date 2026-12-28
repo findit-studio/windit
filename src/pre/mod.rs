@@ -131,10 +131,10 @@ pub fn slice_pad_mask<T: Copy>(elements: &[T], span: &Span, pad: T) -> (Vec<T>, 
   let window = span.window();
 
   let mut values = Vec::with_capacity(window);
+  let mut mask = Vec::with_capacity(window);
+
   values.extend_from_slice(&elements[span.start()..span.end()]);
   values.resize(window, pad);
-
-  let mut mask = Vec::with_capacity(window);
   mask.resize(span.len(), 1u8);
   mask.resize(window, 0u8);
 
@@ -172,19 +172,20 @@ pub fn try_slice_pad_mask<T: Copy>(
   let window = span.window();
   let too_large = || WinditError::AllocFailed { elements: window };
 
-  // Reserved rather than delegated to `slice_pad_mask`: the infallible variant
-  // reaches the window through `Vec::with_capacity`, which panics on a capacity
-  // overflow instead of returning. Both vectors are grown to exactly
-  // `window` afterwards, and `span.len() <= window` holds by the span invariant,
-  // so neither `extend_from_slice` nor `resize` can reallocate past what was
-  // reserved here.
+  // Reserve both vectors before extending or resizing either: the infallible
+  // variant reaches the window through `Vec::with_capacity`, which panics on a
+  // capacity overflow instead of returning. Reserving `values` first rejects
+  // an impossible `T` layout without allocating `mask`, and reserving `mask`
+  // before `values.resize` rejects an impossible window for zero-sized `T`
+  // before any padding loop runs. `span.len() <= window` holds by the span
+  // invariant, so neither `extend_from_slice` nor `resize` can reallocate.
   let mut values = Vec::new();
   values.try_reserve_exact(window).map_err(|_| too_large())?;
-  values.extend_from_slice(&elements[span.start()..required]);
-  values.resize(window, pad);
-
   let mut mask = Vec::new();
   mask.try_reserve_exact(window).map_err(|_| too_large())?;
+
+  values.extend_from_slice(&elements[span.start()..required]);
+  values.resize(window, pad);
   mask.resize(span.len(), 1u8);
   mask.resize(window, 0u8);
 
@@ -223,11 +224,19 @@ pub fn try_slice_pad_mask_packed<T: Copy + Send + Sync>(
   let window = span.window();
   let too_large = || WinditError::AllocFailed { elements: window };
 
-  // Allocate the byte mask first: `BytesMut::try_zeroed` validates `window <=
-  // isize::MAX` even for zero-sized `T`, preventing `values.try_resize` from
-  // spinning on an unrepresentable window.
-  let mut mask = packvec::BytesMut::try_zeroed(window).map_err(|_| too_large())?;
+  // Validate both array layouts up front so an unrepresentable `values` or
+  // `mask` layout fails in O(1) without allocating or zeroing either buffer.
+  if core::alloc::Layout::array::<T>(window).is_err()
+    || core::alloc::Layout::array::<u8>(window).is_err()
+  {
+    return Err(too_large());
+  }
+
+  // Reserve `values` before zeroing `mask` so an unservable `values` buffer
+  // never allocates and zeroes `mask`, and keep both allocations before
+  // `values.try_resize` so a zero-sized `T` cannot stall on an unservable mask.
   let mut values = packvec::VecMut::<T>::try_with_capacity(window).map_err(|_| too_large())?;
+  let mut mask = packvec::BytesMut::try_zeroed(window).map_err(|_| too_large())?;
   values
     .try_extend_from_slice(&elements[span.start()..required])
     .map_err(|_| too_large())?;
