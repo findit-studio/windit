@@ -140,6 +140,14 @@ jobs:
         run: cargo check --target thumbv7em-none-eabihf --no-default-features --features half
       - name: cargo check --target thumbv7em-none-eabihf --features alloc,half
         run: cargo check --target thumbv7em-none-eabihf --no-default-features --features alloc,half
+      # `packvec` does not imply `alloc`: inline-only handles build bare-metal
+      # without a heap, and `alloc` / `serde` forward weakly into packvec.
+      - name: cargo check --target thumbv7em-none-eabihf --features packvec
+        run: cargo check --target thumbv7em-none-eabihf --no-default-features --features packvec
+      - name: cargo check --target thumbv7em-none-eabihf --features alloc,packvec
+        run: cargo check --target thumbv7em-none-eabihf --no-default-features --features alloc,packvec
+      - name: cargo check --target thumbv7em-none-eabihf --features alloc,packvec,serde
+        run: cargo check --target thumbv7em-none-eabihf --no-default-features --features alloc,packvec,serde
 
   # Prove rustdoc is warning-clean on every feature row, not just under
   # `--all-features`. A doc comment can carry an intra-doc link to an item that
@@ -298,7 +306,7 @@ jobs:
   # cannot regress the floor silently. Warnings are not denied here: lints evolve
   # across toolchains, so MSRV is about buildability only.
   msrv:
-    name: msrv (1.95)
+    name: msrv (1.101)
     runs-on: ubuntu-latest
     env:
       RUSTFLAGS: ""
@@ -310,6 +318,8 @@ jobs:
           - "--no-default-features --features std"
           - "--no-default-features --features text"
           - "--no-default-features --features serde"
+          - "--no-default-features --features packvec"
+          - "--no-default-features --features alloc,packvec"
           - "--all-features"
     steps:
       - uses: actions/checkout@v7
@@ -323,8 +333,8 @@ jobs:
           key: ${{ runner.os }}-msrv-${{ hashFiles('**/Cargo.lock') }}
           restore-keys: |
             ${{ runner.os }}-msrv-
-      - name: Install Rust 1.95
-        run: rustup toolchain install 1.95 --profile minimal && rustup default 1.95
+      - name: Install Rust 1.101
+        run: rustup toolchain install 1.101 --profile minimal && rustup default 1.101
       - name: cargo build ${{ matrix.features }}
         run: cargo build ${{ matrix.features }}
 

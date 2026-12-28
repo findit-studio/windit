@@ -10,7 +10,7 @@ keywords = ["windowing", "embedding", "aggregation", "chunking", "vad"]
 categories = ["algorithms", "no-std", "text-processing"]
 license = "MIT OR Apache-2.0"
 readme = "README.md"
-rust-version = "1.95"
+rust-version = "1.101"
 # Keep the published package to source, license, readme, and the acceptance
 # suite; CI configuration is development-only.
 exclude = [
@@ -39,15 +39,20 @@ harness = false
 # ever decoupled.
 [features]
 default = ["alloc"]
-alloc = []
-std = ["alloc"]
+alloc = ["packvec?/alloc"]
+std = ["alloc", "packvec?/std"]
 text = ["alloc", "dep:unicode-segmentation"]
-serde = ["dep:serde"]
+serde = ["dep:serde", "packvec?/serde"]
 # f16 / bf16 storage scalars. Named for its dependency per the `serde` precedent,
 # and deliberately does NOT imply `alloc`: the scalars are core-tier, so
 # `--no-default-features --features half` is a valid trait-surface-plus-scalars
 # build with no algorithms.
 half = ["dep:half"]
+# Compact inline-or-shared buffers (`packvec::Vec`, `packvec::Bytes`) for
+# pre-processing (`pre::try_slice_pad_mask_packed`). Deliberately does NOT imply
+# `alloc`: inline windows fit without a heap, and `alloc` / `std` / `serde` are
+# forwarded weakly above.
+packvec = ["dep:packvec"]
 
 [dependencies]
 # `libm` supplies `sqrtf` / `sqrt` for `Real::sqrt`, which core cannot provide
@@ -64,7 +69,7 @@ half = ["dep:half"]
 libm = "0.2"
 # Word and sentence boundaries for the `text` feature. Unbounded within 1.x: the
 # newest release (1.13.3) declares `rust-version = 1.85`, well under this crate's
-# 1.95 MSRV, so the version ceiling this dependency used to carry is obsolete.
+# 1.101 MSRV, so the version ceiling this dependency used to carry is obsolete.
 # Default features are not disabled because there are none to disable: the
 # crate's sole feature (`no_std`) is a legacy no-op and is not a default, and the
 # crate is `no_std`-compatible as shipped — proven by CI's bare-metal
@@ -79,8 +84,14 @@ serde = { version = "1", optional = true, default-features = false, features = [
 # crate's: `std = ["alloc"]`, `alloc = []`), so the bare-metal tier stays intact;
 # on targets without native half-precision intrinsics the f64 conversions are
 # pure-Rust core code. MSRV: half 2.7.1 declares rust-version 1.81, inside this
-# crate's 1.95.
+# crate's 1.101.
 half = { version = "2", optional = true, default-features = false }
+# Compact inline-or-shared handles for `pre::try_slice_pad_mask_packed`.
+# `default-features = false` drops packvec's `std` default so bare-metal
+# `--no-default-features --features packvec` and `--features alloc,packvec`
+# stay `no_std`. MSRV: packvec 0.3 declares rust-version 1.100, inside this
+# crate's 1.101.
+packvec = { version = "0.3", optional = true, default-features = false }
 
 [dev-dependencies]
 criterion = "0.8"

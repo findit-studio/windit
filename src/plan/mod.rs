@@ -1447,6 +1447,116 @@ impl core::fmt::Display for WindowOptions {
 #[derive(Clone, Copy, Debug)]
 pub struct WindowPlan;
 
+const fn keep_tail_len(tail: TailPolicy, len: usize, w: usize) -> bool {
+  match tail {
+    TailPolicy::DropBelowMin(m) => len >= m || len == w,
+    TailPolicy::KeepWithCoverage | TailPolicy::PadFull => true,
+  }
+}
+
+/// Exact number of spans produced for `input_len` under a validated
+/// [`WindowOptions`], computed in O(1) without allocating.
+const fn exact_span_count(opts: &WindowOptions, input_len: usize) -> usize {
+  if input_len == 0 {
+    return 0;
+  }
+  let (w, hop, tail) = (opts.window(), opts.hop(), *opts.tail());
+  if input_len <= w {
+    if keep_tail_len(tail, input_len, w) {
+      return 1;
+    }
+    return 0;
+  }
+  // Spans start at `0, hop, 2*hop, ...` and stop after the first start leaving
+  // at most a window of input (`input_len - start <= w`). Every earlier start
+  // satisfies `start < input_len - w`, covers a full window (`len == w`), and
+  // is therefore kept under every `TailPolicy`.
+  let rem = input_len - w;
+  let k_last_full = (rem - 1) / hop;
+  let full_count = k_last_full + 1;
+  if let Some(tail_start) = (k_last_full * hop).checked_add(hop) {
+    if tail_start < input_len && keep_tail_len(tail, input_len - tail_start, w) {
+      return full_count + 1;
+    }
+  }
+  full_count
+}
+
+impl WindowPlan {
+  /// Exact number of [`Span`]s that `WindowPlan::spans` or
+  /// [`WindowPlan::spans_into`] produces for `input_len` elements under `opts`,
+  /// computed in O(1) with zero allocations.
+  ///
+  /// Useful for sizing an output buffer before calling
+  /// [`WindowPlan::spans_into`] in `no_std` or allocation-free code.
+  ///
+  /// # Errors
+  ///
+  /// Propagates [`WindowOptions::validate`] and returns
+  /// [`WinditError::TooManyWindows`] if the plan would exceed
+  /// [`WindowOptions::max_windows`].
+  pub const fn span_count(opts: &WindowOptions, input_len: usize) -> Result<usize, WinditError> {
+    if let Err(err) = opts.validate() {
+      return Err(err);
+    }
+    let count = exact_span_count(opts, input_len);
+    if let Some(max) = opts.max_windows() {
+      if count > max {
+        return Err(WinditError::TooManyWindows {
+          got: max.saturating_add(1),
+          max,
+        });
+      }
+    }
+    Ok(count)
+  }
+
+  /// Plan the windows covering `input_len` elements under `opts` directly into
+  /// `out` in input order, returning the number of [`Span`]s written without
+  /// allocating.
+  ///
+  /// Writes the planned spans into `out[..count]` and leaves any trailing
+  /// elements `out[count..]` untouched. All geometry, cap, and capacity checks
+  /// run before writing, so an error leaves `out` untouched.
+  ///
+  /// # Errors
+  ///
+  /// - Propagates [`WindowOptions::validate`] and
+  ///   [`WinditError::TooManyWindows`] from [`WindowPlan::span_count`].
+  /// - Returns [`WinditError::DimMismatch`] if `out.len() < count`, reporting
+  ///   `got = out.len()` and `expected = count`.
+  pub fn spans_into(
+    opts: &WindowOptions,
+    input_len: usize,
+    out: &mut [Span],
+  ) -> Result<usize, WinditError> {
+    let count = Self::span_count(opts, input_len)?;
+    if out.len() < count {
+      return Err(WinditError::DimMismatch {
+        got: out.len(),
+        expected: count,
+      });
+    }
+    if count == 0 {
+      return Ok(0);
+    }
+    let (w, hop) = (opts.window(), opts.hop());
+    let mut start = 0usize;
+    for slot in &mut out[..count] {
+      let len = core::cmp::min(w, input_len - start);
+      // `w` is non-zero (validated), `exact_span_count` guarantees
+      // `start < input_len`, and `len <= input_len - start`, so the whole span
+      // invariant holds and `Span::new` cannot panic here.
+      *slot = Span::new(start, len, w);
+      // For every slot before the last, `start + hop < input_len <= usize::MAX`
+      // by `exact_span_count`, so `saturating_add` is exact on every step that
+      // reads `start` again and avoids overflow on the final iteration.
+      start = start.saturating_add(hop);
+    }
+    Ok(count)
+  }
+}
+
 #[cfg(any(feature = "std", feature = "alloc"))]
 #[cfg_attr(docsrs, doc(cfg(any(feature = "std", feature = "alloc"))))]
 const _: () = {
@@ -1475,77 +1585,24 @@ const _: () = {
     /// Setting [`WindowOptions::max_windows`] converts that into the sharper
     /// `TooManyWindows` at a bound of the caller's choosing.
     pub fn spans(opts: &WindowOptions, input_len: usize) -> Result<Vec<Span>, WinditError> {
-      opts.validate()?;
-      let (w, hop) = (opts.window(), opts.hop());
+      let count = Self::span_count(opts, input_len)?;
       let mut out = Vec::new();
-      if input_len == 0 {
+      if count == 0 {
         return Ok(out);
       }
-      // Reserving the plan up front is what keeps an unservable one from being
-      // approached a `push` at a time: `usize::MAX` elements at hop 1 is a well
-      // formed request no allocator can answer, and walking toward it is neither
-      // faster to fail nor more informative than saying so.
-      //
-      // The loop visits `start` at 0, hop, 2*hop, ... and stops at the first one
-      // that leaves at most a window of input (`input_len - start <= w`), so the
-      // count is the hops strictly below `input_len - w`, plus that final tail
-      // window. Deriving it from the hop alone would be wildly loose in exactly
-      // the geometry that matters -- a window near `usize::MAX` with a small hop
-      // places two spans, while `ceil(input_len / hop)` would ask for 1e17.
-      // Capping the reservation at `max + 1` keeps `TooManyWindows` the answer
-      // wherever the cap is what the plan actually runs into.
-      let planned = if input_len <= w {
-        1
-      } else {
-        ((input_len - w - 1) / hop).saturating_add(2)
-      };
-      let reserve = match opts.max_windows() {
-        Some(max) => core::cmp::min(planned, max.saturating_add(1)),
-        None => planned,
-      };
+      // Reserving the exact span count up front rejects an unservable plan in
+      // O(1) without approaching it one `push` at a time, and avoids both
+      // over-reservation when a tail is dropped or strided past and per-step
+      // cap checks in the loop below.
       out
-        .try_reserve_exact(reserve)
-        .map_err(|_| WinditError::AllocFailed { elements: reserve })?;
+        .try_reserve_exact(count)
+        .map_err(|_| WinditError::AllocFailed { elements: count })?;
+      let (w, hop) = (opts.window(), opts.hop());
       let mut start = 0usize;
-      loop {
-        // Reachable only when `hop > w` (a stride wider than the window); keeps
-        // the function total instead of underflowing `input_len - start`.
-        if start >= input_len {
-          break;
-        }
+      for _ in 0..count {
         let len = core::cmp::min(w, input_len - start);
-        // `input_len - start` is safe under the loop guard (`start < input_len`);
-        // computing the tail this way avoids overflowing `start + w` when
-        // `input_len` is within a window of `usize::MAX`.
-        let is_tail = input_len - start <= w;
-        let keep = match opts.tail() {
-          TailPolicy::DropBelowMin(m) => len >= *m || len == w,
-          _ => true,
-        };
-        if keep {
-          // `w` is non-zero (validated) and the loop guard gives `start <
-          // input_len`, so `len` is in `1..=w`; `len` is also at most
-          // `input_len - start`, so `start + len <= input_len` is representable.
-          // The whole span invariant holds, and `new` cannot panic here.
-          out.push(Span::new(start, len, w));
-        }
-        if let Some(max) = opts.max_windows() {
-          if out.len() > max {
-            return Err(WinditError::TooManyWindows {
-              got: out.len(),
-              max,
-            });
-          }
-        }
-        if is_tail {
-          break;
-        }
-        // A hop that would carry `start` past `usize::MAX` cannot reach any further
-        // in-bounds element, so stop rather than wrap.
-        match start.checked_add(hop) {
-          Some(s) => start = s,
-          None => break,
-        }
+        out.push(Span::new(start, len, w));
+        start = start.saturating_add(hop);
       }
       Ok(out)
     }
