@@ -49,7 +49,9 @@ samples, tokens, patches, and frames are treated identically.
 Those same spans drive **both** ends of a pipeline:
 
 - **pre**: slice each span out of the input, right-pad it to a full window, and
-  emit a `1`/`0` real-vs-pad mask (`slice_pad_mask`).
+  emit a `1`/`0` real-vs-pad mask (`slice_pad_mask`, zero-allocation
+  `slice_pad_mask_into`, or compact `packvec` handles with
+  `try_slice_pad_mask_packed`).
 - **post**: carry each window's result in a [`Windowed<V>`] (a value paired with
   its span) and aggregate, smooth, or segment it.
 
@@ -267,12 +269,13 @@ breaking change. See the [`scalar`] module docs.
 ## `no_std`
 
 `windit` is `no_std + alloc`. `default = ["alloc"]`, because every operation that
-returns a `Vec` needs it — but the whole streaming surface does not: the value,
-geometry, and scalar types, the smoothing / gating / segmentation traits with
-their scalar configs and states, [`Segmenter`], and [`Decoder`] all compile with
-`--no-default-features` and allocate nothing. The one smoother outside that tier
-is [`VectorEma`], whose state is one accumulator component per embedding
-dimension rather than O(1). `WinditError` implements
+returns a `Vec` needs it — but the whole zero-allocation and streaming surface
+does not: the value, geometry, and scalar types, `WindowPlan::span_count`,
+`WindowPlan::spans_into`, `pre::slice_pad_mask_into`, the smoothing / gating /
+segmentation traits with their scalar configs and states, [`Segmenter`], and
+[`Decoder`] all compile with `--no-default-features` and allocate nothing. The
+one smoother outside that tier is [`VectorEma`], whose state is one accumulator
+component per embedding dimension rather than O(1). `WinditError` implements
 `core::error::Error` on every tier, `std` included. The optional features are
 additive:
 
@@ -283,6 +286,7 @@ additive:
 | `text`    | content-aware string chunking (`unicode-segmentation`)           |
 | `serde`   | `Serialize` / `Deserialize` for the configuration and policy enums |
 | `half`    | the `half::f16` and `half::bf16` storage scalars (no `alloc` implied) |
+| `packvec` | compact inline-or-shared buffers (`pre::try_slice_pad_mask_packed`, via `packvec`; no `alloc` implied) |
 
 ## License
 

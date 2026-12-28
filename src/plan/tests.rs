@@ -2076,3 +2076,134 @@ fn keys_are_named_and_located() {
     "{refused}"
   );
 }
+
+#[test]
+fn span_count_is_const_and_matches_spans_across_geometries() {
+  const CONST_COUNT: Result<usize, WinditError> =
+    WindowPlan::span_count(&WindowOptions::new(4), 10);
+  assert_eq!(CONST_COUNT, Ok(3));
+
+  for w in 1usize..=6 {
+    for hop in 1usize..=10 {
+      for tail in [
+        TailPolicy::KeepWithCoverage,
+        TailPolicy::PadFull,
+        TailPolicy::DropBelowMin(0),
+        TailPolicy::DropBelowMin(1),
+        TailPolicy::DropBelowMin(2),
+        TailPolicy::DropBelowMin(w),
+        TailPolicy::DropBelowMin(w + 2),
+      ] {
+        let opts = WindowOptions::new(w).with_hop(hop).with_tail(tail);
+        for input_len in 0usize..=20 {
+          let expected = WindowPlan::spans(&opts, input_len).unwrap();
+          let count = WindowPlan::span_count(&opts, input_len).unwrap();
+          assert_eq!(
+            count,
+            expected.len(),
+            "span_count mismatch for w={w}, hop={hop}, tail={tail:?}, len={input_len}"
+          );
+
+          let sentinel = Span::new(999, 1, 1);
+          let mut buf = vec![sentinel; count + 2];
+          let written = WindowPlan::spans_into(&opts, input_len, &mut buf).unwrap();
+          assert_eq!(written, count);
+          assert_eq!(&buf[..written], expected.as_slice());
+          assert_eq!(buf[written], sentinel);
+          assert_eq!(buf[written + 1], sentinel);
+        }
+      }
+    }
+  }
+}
+
+#[test]
+fn spans_into_checks_bounds_and_caps_without_mutating_out() {
+  let opts = WindowOptions::new(4);
+  let sentinel = Span::new(77, 1, 1);
+  let mut too_small = [sentinel; 2];
+  assert_eq!(
+    WindowPlan::spans_into(&opts, 10, &mut too_small),
+    Err(WinditError::DimMismatch {
+      got: 2,
+      expected: 3
+    })
+  );
+  assert_eq!(too_small, [sentinel; 2]);
+
+  // Cap error takes precedence over buffer size, matching `WindowPlan::spans`.
+  let capped = WindowOptions::new(4).with_max_windows(2);
+  assert_eq!(
+    WindowPlan::spans_into(&capped, 10, &mut too_small),
+    Err(WinditError::TooManyWindows { got: 3, max: 2 })
+  );
+  assert_eq!(too_small, [sentinel; 2]);
+
+  // Dropping a ragged tail below `DropBelowMin` brings the plan under the cap.
+  let dropped_to_zero = WindowOptions::new(4)
+    .with_tail(TailPolicy::DropBelowMin(3))
+    .with_max_windows(0);
+  assert_eq!(WindowPlan::span_count(&dropped_to_zero, 2), Ok(0));
+  assert_eq!(WindowPlan::spans_into(&dropped_to_zero, 2, &mut []), Ok(0));
+
+  // Invalid options propagate cleanly.
+  assert_eq!(
+    WindowPlan::span_count(&WindowOptions::new(0), 10),
+    Err(WinditError::ZeroWindow)
+  );
+  assert_eq!(
+    WindowPlan::spans_into(&WindowOptions::new(4).with_overlap(4), 10, &mut too_small),
+    Err(WinditError::OverlapGeWindow {
+      overlap: 4,
+      window: 4
+    })
+  );
+}
+
+#[test]
+fn span_count_and_spans_into_handle_usize_max_boundaries() {
+  let opts = WindowOptions::new(usize::MAX - 10).with_hop(100);
+  assert_eq!(WindowPlan::span_count(&opts, usize::MAX - 5), Ok(2));
+  let mut buf = [Span::new(0, 1, 1); 2];
+  assert_eq!(
+    WindowPlan::spans_into(&opts, usize::MAX - 5, &mut buf),
+    Ok(2)
+  );
+  assert_eq!(
+    buf.as_slice(),
+    WindowPlan::spans(&opts, usize::MAX - 5).unwrap().as_slice()
+  );
+
+  let hop = usize::MAX / 2 + 1;
+  let overflow_hop = WindowOptions::new(10).with_hop(hop);
+  assert_eq!(WindowPlan::span_count(&overflow_hop, usize::MAX), Ok(2));
+  assert_eq!(
+    WindowPlan::spans_into(&overflow_hop, usize::MAX, &mut buf),
+    Ok(2)
+  );
+  assert_eq!(
+    buf.as_slice(),
+    WindowPlan::spans(&overflow_hop, usize::MAX)
+      .unwrap()
+      .as_slice()
+  );
+
+  // Stride wider than input: next start equals `usize::MAX`, so only one span.
+  let wide = WindowOptions::new(4).with_hop(usize::MAX);
+  assert_eq!(WindowPlan::span_count(&wide, usize::MAX), Ok(1));
+  assert_eq!(WindowPlan::spans_into(&wide, usize::MAX, &mut buf), Ok(1));
+  assert_eq!(buf[0], Span::new(0, 4, 4));
+
+  // Unbounded hop=1 over `usize::MAX` elements reports exact count without looping.
+  assert_eq!(
+    WindowPlan::span_count(&WindowOptions::new(1), usize::MAX),
+    Ok(usize::MAX)
+  );
+  assert_eq!(
+    WindowPlan::spans_into(&WindowOptions::new(1), usize::MAX, &mut buf),
+    Err(WinditError::DimMismatch {
+      got: 2,
+      expected: usize::MAX
+    })
+  );
+}

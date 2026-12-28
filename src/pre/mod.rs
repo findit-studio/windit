@@ -1,16 +1,92 @@
 //! Pre-processing: turn a span into a fixed-width, padded window and its mask.
 //!
-//! A `Span` from a `WindowPlan` selects a run of
-//! real input elements; `slice_pad_mask` copies them into a `window`-length
-//! buffer, right-pads the remainder, and produces the matching attention mask
-//! (`1` for real elements, `0` for padding).
+//! A [`Span`] from a [`WindowPlan`](crate::plan::WindowPlan) selects a run of
+//! real input elements. [`slice_pad_mask_into`] copies them into caller-supplied
+//! `window`-length buffers, right-pads the remainder, and writes the matching
+//! attention mask (`1` for real elements, `0` for padding) with zero heap
+//! allocations — available even without `alloc`.
+//!
+//! With the `alloc` feature (the default), `slice_pad_mask` and
+//! `try_slice_pad_mask` return owned `Vec` buffers. With the `packvec` feature,
+//! `try_slice_pad_mask_packed` returns compact inline-or-shared `packvec::Vec`
+//! and `packvec::Bytes` handles that avoid heap allocation for small windows
+//! and clone in O(1) when heap-backed.
 
+#[cfg(any(feature = "std", feature = "alloc"))]
 use std::vec::Vec;
 
 use crate::{error::WinditError, plan::Span};
 
 #[cfg(test)]
 mod tests;
+
+/// Validate that `span` fits within a slice of length `elements_len`, returning
+/// `span.start() + span.len()`.
+fn check_span_bounds(elements_len: usize, span: &Span) -> Result<usize, WinditError> {
+  let Some(required) = span.start().checked_add(span.len()) else {
+    return Err(WinditError::InvalidSpan {
+      start: span.start(),
+      len: span.len(),
+      window: span.window(),
+    });
+  };
+  if required > elements_len {
+    return Err(WinditError::DimMismatch {
+      got: elements_len,
+      expected: required,
+    });
+  }
+  Ok(required)
+}
+
+/// Slice `elements` to `span`, right-pad to `span.window()` with `pad`, and
+/// write the matching mask into caller-supplied buffers without allocating.
+///
+/// Copies the `span.len()` real elements `elements[span.start()..span.end()]`
+/// into `out_values[..span.len()]`, fills `out_values[span.len()..]` with
+/// `pad`, fills `out_mask[..span.len()]` with `1u8`, and fills
+/// `out_mask[span.len()..]` with `0u8`.
+///
+/// All bounds and output-slice lengths are checked before any write, so an
+/// error leaves `out_values` and `out_mask` untouched.
+///
+/// # Errors
+///
+/// - [`WinditError::InvalidSpan`] if `span.start() + span.len()` is not
+///   representable as a `usize`.
+/// - [`WinditError::DimMismatch`] if `span.end() > elements.len()` (reporting
+///   `got = elements.len()` and `expected = span.end()`), or if either
+///   `out_values.len()` or `out_mask.len()` differs from `span.window()`
+///   (reporting `got = buf.len()` and `expected = span.window()`).
+pub fn slice_pad_mask_into<T: Copy>(
+  elements: &[T],
+  span: &Span,
+  pad: T,
+  out_values: &mut [T],
+  out_mask: &mut [u8],
+) -> Result<(), WinditError> {
+  let required = check_span_bounds(elements.len(), span)?;
+  let window = span.window();
+  if out_values.len() != window {
+    return Err(WinditError::DimMismatch {
+      got: out_values.len(),
+      expected: window,
+    });
+  }
+  if out_mask.len() != window {
+    return Err(WinditError::DimMismatch {
+      got: out_mask.len(),
+      expected: window,
+    });
+  }
+
+  let len = span.len();
+  out_values[..len].copy_from_slice(&elements[span.start()..required]);
+  out_values[len..].fill(pad);
+  out_mask[..len].fill(1u8);
+  out_mask[len..].fill(0u8);
+  Ok(())
+}
 
 /// Slice `elements` to `span`, right-pad to the span's window size with `pad`,
 /// and build the matching mask.
@@ -23,7 +99,8 @@ mod tests;
 /// The span must be valid for `elements`, i.e. produced by a
 /// [`WindowPlan`](crate::plan::WindowPlan) over the same sequence. A span that
 /// runs past `elements` trips a debug assertion; use [`try_slice_pad_mask`] for
-/// a checked variant.
+/// a checked variant, or [`slice_pad_mask_into`] to write into reusable buffers
+/// without allocating.
 ///
 /// Whether the span is well formed in itself is not this function's concern:
 /// [`Span`] enforces `0 < len <= window` and a representable
@@ -41,6 +118,8 @@ mod tests;
 /// span over a one-element input — so this is reachable from a well-formed
 /// geometry rather than only from a bug. [`try_slice_pad_mask`] reports it as
 /// [`WinditError::AllocFailed`] instead.
+#[cfg(any(feature = "std", feature = "alloc"))]
+#[cfg_attr(docsrs, doc(cfg(any(feature = "std", feature = "alloc"))))]
 pub fn slice_pad_mask<T: Copy>(elements: &[T], span: &Span, pad: T) -> (Vec<T>, Vec<u8>) {
   debug_assert!(
     span.end() <= elements.len(),
@@ -82,24 +161,14 @@ pub fn slice_pad_mask<T: Copy>(elements: &[T], span: &Span, pad: T) -> (Vec<T>, 
 /// `(start 0, len 1, window usize::MAX)`, which satisfies every span invariant
 /// and passes every check above. [`slice_pad_mask`] would then panic on a
 /// capacity overflow; here the window is asked for rather than assumed.
+#[cfg(any(feature = "std", feature = "alloc"))]
+#[cfg_attr(docsrs, doc(cfg(any(feature = "std", feature = "alloc"))))]
 pub fn try_slice_pad_mask<T: Copy>(
   elements: &[T],
   span: &Span,
   pad: T,
 ) -> Result<(Vec<T>, Vec<u8>), WinditError> {
-  let Some(required) = span.start().checked_add(span.len()) else {
-    return Err(WinditError::InvalidSpan {
-      start: span.start(),
-      len: span.len(),
-      window: span.window(),
-    });
-  };
-  if required > elements.len() {
-    return Err(WinditError::DimMismatch {
-      got: elements.len(),
-      expected: required,
-    });
-  }
+  let required = check_span_bounds(elements.len(), span)?;
   let window = span.window();
   let too_large = || WinditError::AllocFailed { elements: window };
 
@@ -111,13 +180,62 @@ pub fn try_slice_pad_mask<T: Copy>(
   // reserved here.
   let mut values = Vec::new();
   values.try_reserve_exact(window).map_err(|_| too_large())?;
-  values.extend_from_slice(&elements[span.start()..span.end()]);
+  values.extend_from_slice(&elements[span.start()..required]);
   values.resize(window, pad);
 
   let mut mask = Vec::new();
   mask.try_reserve_exact(window).map_err(|_| too_large())?;
   mask.resize(span.len(), 1u8);
   mask.resize(window, 0u8);
+
+  Ok((values, mask))
+}
+
+/// The compact-buffer counterpart of `try_slice_pad_mask`: slice `elements` to
+/// `span`, right-pad with `pad`, and return frozen [`packvec::Vec`] and
+/// [`packvec::Bytes`] handles.
+///
+/// Small windows that fit within [`packvec::Vec::INLINE_CAPACITY`] (and
+/// `packvec::Bytes::INLINE_CAPACITY` for the mask) stay inline with zero heap
+/// allocations — even when built without `alloc`. Larger windows spill to
+/// shared heap storage when `alloc` or `std` is enabled on targets with
+/// pointer-width atomics, allowing O(1) reference-counted cloning across
+/// threads. For caller-owned scratch buffers with no allocation at any window
+/// size, use [`slice_pad_mask_into`].
+///
+/// # Errors
+///
+/// - [`WinditError::InvalidSpan`] if `span.start() + span.len()` is not
+///   representable as a `usize`.
+/// - [`WinditError::DimMismatch`] if `span.end() > elements.len()`, reporting
+///   `got = elements.len()` and `expected = span.end()`.
+/// - [`WinditError::AllocFailed`] if the buffers cannot be allocated or frozen
+///   (including when the window exceeds inline capacity in a build without
+///   `alloc` or without shared-storage support).
+#[cfg(feature = "packvec")]
+#[cfg_attr(docsrs, doc(cfg(feature = "packvec")))]
+pub fn try_slice_pad_mask_packed<T: Copy + Send + Sync>(
+  elements: &[T],
+  span: &Span,
+  pad: T,
+) -> Result<(packvec::Vec<T>, packvec::Bytes), WinditError> {
+  let required = check_span_bounds(elements.len(), span)?;
+  let window = span.window();
+  let too_large = || WinditError::AllocFailed { elements: window };
+
+  // Allocate the byte mask first: `BytesMut::try_zeroed` validates `window <=
+  // isize::MAX` even for zero-sized `T`, preventing `values.try_resize` from
+  // spinning on an unrepresentable window.
+  let mut mask = packvec::BytesMut::try_zeroed(window).map_err(|_| too_large())?;
+  let mut values = packvec::VecMut::<T>::try_with_capacity(window).map_err(|_| too_large())?;
+  values
+    .try_extend_from_slice(&elements[span.start()..required])
+    .map_err(|_| too_large())?;
+  values.try_resize(window, pad).map_err(|_| too_large())?;
+  mask.as_mut_slice()[..span.len()].fill(1u8);
+
+  let values = values.try_freeze().map_err(|_| too_large())?;
+  let mask = mask.try_freeze().map_err(|_| too_large())?;
 
   Ok((values, mask))
 }
