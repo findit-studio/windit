@@ -374,4 +374,18 @@ fn packed_heap_windows_match_try_slice_pad_mask_and_share_on_clone() {
     assert!(core::ptr::eq(values.as_ptr(), values_clone.as_ptr()));
     assert!(core::ptr::eq(mask.as_ptr(), mask_clone.as_ptr()));
   }
+
+  // Spilled `values` (8 * 4 = 32 bytes) with inline `mask` (8 bytes) on both
+  // 32-bit and 64-bit targets, across both full and padded windows.
+  for span in [Span::new(0, 8, 8), Span::new(0, 5, 8)] {
+    let (expected_values, expected_mask) = try_slice_pad_mask(&input, &span, 9999).unwrap();
+    let (values, mask) = try_slice_pad_mask_packed(&input, &span, 9999).unwrap();
+    assert_eq!(values.as_slice(), expected_values.as_slice());
+    assert_eq!(mask.as_slice(), expected_mask.as_slice());
+    assert!(values.allocator().is_some());
+    assert!(mask.allocator().is_none());
+
+    let values_clone = values.clone();
+    assert!(core::ptr::eq(values.as_ptr(), values_clone.as_ptr()));
+  }
 }

@@ -221,8 +221,11 @@ pub fn try_slice_pad_mask_packed<T: Copy + Send + Sync>(
   span: &Span,
   pad: T,
 ) -> Result<(packvec::Vec<T>, packvec::Bytes), WinditError> {
+  use packvec::BufMut as _;
+
   let required = check_span_bounds(elements.len(), span)?;
   let window = span.window();
+  let len = span.len();
   let too_large = || WinditError::AllocFailed { elements: window };
 
   // Without heap shared-storage support under this crate's own declared
@@ -236,7 +239,7 @@ pub fn try_slice_pad_mask_packed<T: Copy + Send + Sync>(
   }
 
   // Validate both array layouts up front so an unrepresentable `values` or
-  // `mask` layout fails in O(1) without allocating or zeroing either buffer.
+  // `mask` layout fails in O(1) without allocating either buffer.
   #[cfg(all(any(feature = "std", feature = "alloc"), target_has_atomic = "ptr"))]
   if core::alloc::Layout::array::<T>(window).is_err()
     || core::alloc::Layout::array::<u8>(window).is_err()
@@ -244,19 +247,36 @@ pub fn try_slice_pad_mask_packed<T: Copy + Send + Sync>(
     return Err(too_large());
   }
 
-  // Reserve `values` before zeroing `mask` so an unservable `values` buffer
-  // never allocates and zeroes `mask`, and keep both allocations before
-  // `values.try_resize` so a zero-sized `T` cannot stall on an unservable mask.
-  let mut values = packvec::VecMut::<T>::try_with_capacity(window).map_err(|_| too_large())?;
-  let mut mask = packvec::BytesMut::try_zeroed(window).map_err(|_| too_large())?;
-  values
-    .try_extend_from_slice(&elements[span.start()..required])
-    .map_err(|_| too_large())?;
-  values.try_resize(window, pad).map_err(|_| too_large())?;
-  mask.as_mut_slice()[..span.len()].fill(1u8);
+  let real = &elements[span.start()..required];
+  let (values, mask) = if len == window {
+    // Full window: copy directly into a shared/inline `packvec::Vec` (a single
+    // allocation when spilled, with refcount header room included), then fill
+    // the mask in one pass without pre-zeroing.
+    let values = packvec::Vec::<T>::try_copy_from_slice_in(real, packvec::DEFAULT_ALLOC)
+      .map_err(|_| too_large())?;
+    let mut mask = packvec::BytesMut::try_with_capacity(window).map_err(|_| too_large())?;
+    mask.try_put_bytes(1u8, window).map_err(|_| too_large())?;
+    let mask = mask.try_freeze().map_err(|_| too_large())?;
+    (values, mask)
+  } else {
+    // Padded tail: reserve both buffers before copying or resizing either so an
+    // unservable allocation fails before proportional work runs (including a
+    // zero-sized `T` with an unservable mask), and write each mask byte once.
+    let mut values = packvec::VecMut::<T>::try_with_capacity(window).map_err(|_| too_large())?;
+    let mut mask = packvec::BytesMut::try_with_capacity(window).map_err(|_| too_large())?;
+    values
+      .try_extend_from_slice(real)
+      .map_err(|_| too_large())?;
+    values.try_resize(window, pad).map_err(|_| too_large())?;
+    mask.try_put_bytes(1u8, len).map_err(|_| too_large())?;
+    mask
+      .try_put_bytes(0u8, window - len)
+      .map_err(|_| too_large())?;
 
-  let values = values.try_freeze().map_err(|_| too_large())?;
-  let mask = mask.try_freeze().map_err(|_| too_large())?;
+    let values = values.try_freeze().map_err(|_| too_large())?;
+    let mask = mask.try_freeze().map_err(|_| too_large())?;
+    (values, mask)
+  };
 
   Ok((values, mask))
 }
